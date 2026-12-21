@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-crud-macros"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "Decorator-style macros for nestrs-crud."
 repository = "https://github.com/nestrust/nestrs-crud-macros"

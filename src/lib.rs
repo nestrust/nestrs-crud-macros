@@ -580,6 +580,8 @@ struct CrudOptionsArgs {
     dto: Vec<(syn::Ident, Type)>,
     serialize: Vec<(syn::Ident, Type)>,
     swagger: bool,
+    swagger_responses: Vec<(syn::Ident, Type)>,
+    class_transform_options: Option<syn::Expr>,
     model: Option<ModelArg>,
     target: Option<String>,
     validation: Option<bool>,
@@ -627,6 +629,9 @@ fn parse_models(
 impl CrudOptionsArgs {
     fn model_bindings(&self) -> Vec<TokenStream2> {
         let mut bindings = Vec::new();
+        if let Some(options) = &self.class_transform_options {
+            bindings.push(quote!(merged.class_transform_options = Some(#options);));
+        }
         for (response, fields) in [(false, &self.dto), (true, &self.serialize)] {
             for (field, ty) in fields {
                 let name = quote!(::std::any::type_name::<#ty>().to_owned());
@@ -635,7 +640,13 @@ impl CrudOptionsArgs {
                 } else {
                     quote!(merged.dto.#field = Some(#name);)
                 });
-                if self.swagger {
+                if response && self.class_transform_options.is_some() {
+                    bindings.push(quote! {{
+                        static REGISTER: ::std::sync::Once = ::std::sync::Once::new();
+                        REGISTER.call_once(<#ty>::register_transformer_metadata);
+                    }});
+                }
+                if self.swagger && !(response && self.swagger_responses.iter().any(|(key, _)| key == field)) {
                     bindings.push(quote! {
                         merged.openapi.insert(
                             ::std::any::type_name::<#ty>(),
@@ -645,6 +656,18 @@ impl CrudOptionsArgs {
                     });
                 }
             }
+        }
+        for (field, ty) in &self.swagger_responses {
+            bindings.push(quote! {
+                merged.swagger_responses.#field = Some(::crud::SerializeTarget::Type(
+                    ::std::any::type_name::<#ty>().to_owned(),
+                ));
+                merged.openapi.insert(
+                    ::std::any::type_name::<#ty>(),
+                    || (<#ty as ::swagger::ApiSchema>::name().into_owned(),
+                        ::swagger::generateSchema::<#ty>()),
+                );
+            });
         }
         bindings
     }
@@ -796,6 +819,8 @@ impl Parse for CrudOptionsArgs {
                 "dto" => parse_models(input, &mut options.dto, false)?,
                 "serialize" => parse_models(input, &mut options.serialize, true)?,
                 "swagger" => options.swagger = parse_bool(input)?,
+                "swaggerResponses" => parse_models(input, &mut options.swagger_responses, true)?,
+                "classTransformOptions" => options.class_transform_options = Some(input.parse()?),
                 "model" => options.model = Some(parse_model_arg(input)?),
                 "http" => options.http = parse_bool(input)?,
                 "service" => options.service = Some(input.parse()?),
@@ -815,6 +840,12 @@ impl Parse for CrudOptionsArgs {
                 _ => return Err(syn::Error::new_spanned(ident, "unsupported Crud option")),
             }
             eat_comma(input)?;
+        }
+        if !options.swagger_responses.is_empty() && !options.swagger {
+            return Err(input.error("swaggerResponses requires swagger = true"));
+        }
+        if options.class_transform_options.is_some() && options.serialize.is_empty() {
+            return Err(input.error("classTransformOptions requires typed serialize targets"));
         }
         Ok(options)
     }
@@ -1087,4 +1118,19 @@ fn service_fields_borrow_the_declared_contract() {
     assert_eq!(port.to_string(), quote!(&*self.service).to_string());
     let concrete = service_ref(&syn::parse_quote!(ItemsService));
     assert_eq!(concrete.to_string(), quote!(&self.service).to_string());
+}
+
+#[test]
+fn separates_runtime_dto_from_documented_envelope() {
+    let args = syn::parse_str::<CrudOptionsArgs>(
+        "serialize = { get: Row }, classTransformOptions = opts(), swaggerResponses = { get: Envelope }, swagger = true",
+    ).unwrap();
+    let bindings = args.model_bindings();
+    let code = quote!(#(#bindings)*).to_string();
+    assert!(code.contains("register_transformer_metadata"));
+    assert!(code.contains("swagger_responses . get"));
+    assert!(code.contains("Envelope as :: swagger :: ApiSchema"));
+    assert!(!code.contains("Row as :: swagger :: ApiSchema"));
+    assert!(syn::parse_str::<CrudOptionsArgs>("classTransformOptions = opts()").is_err());
+    assert!(syn::parse_str::<CrudOptionsArgs>("swaggerResponses = { get: A }").is_err());
 }
